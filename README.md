@@ -37,7 +37,7 @@ python3 deepinfer_exporter.py /path/to/d200.jsonl --gpus 64 --port 19120
 
 - **Prefill** 以未缓存输入和含缓存总输入分别计算 TPM/P 卡，并展示输入 token 命中率。
 - **Decode** 统计输出 TPM/D 卡，展示已采集的 TTFT、ITL、E2E 和引擎原生的请求级 TPOT。当前 SGLang 映射使用 ITL 直方图，vLLM 映射额外接入请求级 TPOT。
-- **P/D 队列** 展示 P 的 Bootstrap、Inflight，以及 D 的 Prealloc、Transfer。Waiting 和 Running 位于「运行中 / 排队」面板。
+- **P/D 队列** 按后端展示 P 的 Bootstrap、Inflight，以及 D 的 Prealloc、Transfer。每个后端的 Waiting 和 Running 位于「运行中 / 排队」面板。SGLang 在每个 DP rank 内去重 TP 副本，再汇总各 DP rank，使用引擎上报的优先级总计。面板直接查询原始指标，仍保留的历史样本也按此口径计算。
 - **投机解码与传输** 展示 DSpark 接受长度、KV 使用率与引擎支持的传输指标。
 
 ## 验证与迁移

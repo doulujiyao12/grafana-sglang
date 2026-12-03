@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the live HY8 stack and exercise PD accounting in an isolated Prometheus."""
+"""Check the deployed stack and exercise PD accounting in an isolated Prometheus."""
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +39,9 @@ def live():
     dash = get(grafana + "/api/dashboards/uid/inference-business-local", auth=auth)
     health_source = get(grafana + "/api/datasources/uid/inference-prometheus/health", auth=auth)
     assert health["database"] == "ok" and health_source["status"] == "OK", health_source
-    assert [p["title"] for p in dash["dashboard"]["panels"]] == [p["title"] for p in dashboard()["panels"]]
+    for actual, expected in zip(dash["dashboard"]["panels"], dashboard()["panels"], strict=True):
+        assert actual["title"] == expected["title"]
+        assert [t["expr"] for t in actual.get("targets", [])] == [t["expr"] for t in expected.get("targets", [])], actual["title"]
     proxy = grafana + "/api/datasources/proxy/uid/inference-prometheus"
     assert query(proxy, 'up{job="prometheus"} == 1', auth=auth)
     print(json.dumps({"grafana": health["version"], "dashboard_uid": dash["dashboard"]["uid"],
@@ -50,17 +52,34 @@ def live():
 def verify_pd(image):
     start = time.monotonic()
 
-    def handler(metrics):
+    def queue_samples(engine, role):
+        if engine == "vllm":
+            value = 4 if role == "prefill" else 6
+            return f"vllm:num_requests_running {value}\nvllm:num_requests_waiting {value + 1}\n"
+
+        if role == "prefill":
+            gauges = {"num_running_reqs": 3, "num_queue_reqs": 7, "num_prefill_bootstrap_queue_reqs": 2,
+                      "num_prefill_inflight_queue_reqs": 5, "num_decode_transfer_queue_reqs": 99}
+            # Every TP rank exposes the same queue, plus an overlapping priority series.
+            return "".join(f'sglang:{gauge}{{tp_rank="{tp}",priority="{priority}"}} {value}\n'
+                           for gauge, value in gauges.items() for tp in range(4) for priority in ("", "0"))
+        gauges = {"num_running_reqs": (1, 4), "num_queue_reqs": (5, 9),
+                  "num_decode_prealloc_queue_reqs": (12, 14), "num_decode_transfer_queue_reqs": (2, 6),
+                  "num_prefill_bootstrap_queue_reqs": (99, 99)}
+        return "".join(f'sglang:{gauge}{{dp_rank="{dp}",tp_rank="{tp}"}} {value}\n'
+                       for gauge, values in gauges.items() for dp, value in enumerate(values) for tp in range(2))
+
+    def handler(metrics, gauges):
         class Fixture(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
                 elapsed = time.monotonic() - start
-                body = "".join(
+                body = ("".join(
                     f"# TYPE {name} counter\n{name} {rate * elapsed + 1000:.6f}\n"
                     for name, rate in metrics.items()
-                ).encode()
+                ) + gauges).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; version=0.0.4")
                 self.end_headers()
@@ -84,7 +103,7 @@ def verify_pd(image):
         lane_configs = []
         servers = []
         for engine, role, gpus, values in fixtures:
-            http = ThreadingHTTPServer(("127.0.0.1", 0), handler(values))
+            http = ThreadingHTTPServer(("127.0.0.1", 0), handler(values, queue_samples(engine, role)))
             servers.append(http)
             pool.submit(http.serve_forever)
             lane_configs.append({"endpoint": f"127.0.0.1:{http.server_port}", "engine": engine,
@@ -135,9 +154,26 @@ def verify_pd(image):
             for panel in plot:
                 for item in panel["targets"]:
                     query(url, re.sub(r"\$\{[^}]+\}", ".*", item["expr"]))
+            expected_queues = {
+                "运行中 / 排队": [
+                    {"sglang-prefill": 3, "sglang-decode": 5, "vllm-prefill": 4, "vllm-decode": 6},
+                    {"sglang-prefill": 7, "sglang-decode": 14, "vllm-prefill": 5, "vllm-decode": 7},
+                ],
+                "P/D 队列": [
+                    {"sglang-prefill": 2}, {"sglang-prefill": 5}, {"sglang-decode": 26}, {"sglang-decode": 8},
+                ],
+            }
+            for panel in plot:
+                if panel["title"] not in expected_queues:
+                    continue
+                for item, expected_counts in zip(panel["targets"], expected_queues[panel["title"]], strict=True):
+                    series = query(url, re.sub(r"\$\{[^}]+\}", ".*", item["expr"]))
+                    observed_counts = {sample["metric"]["pod"]: float(sample["value"][1]) for sample in series}
+                    assert observed_counts == expected_counts, (panel["title"], observed_counts, expected_counts)
             print(json.dumps({"promql_roles_verified": True, "fixture_panels": ["P_new_TPM_per_GPU",
                   "P_total_TPM_per_GPU", "D_output_TPM_per_GPU", "input_cache_hit_rate"],
-                  "observed": observed, "queries_checked": sum(len(p["targets"]) for p in plot)}))
+                  "queue_rank_dedup_verified": True, "observed": observed,
+                  "queries_checked": sum(len(p["targets"]) for p in plot)}))
         finally:
             subprocess.run(["docker", "stop", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for http in servers:

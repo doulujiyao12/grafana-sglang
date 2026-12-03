@@ -16,6 +16,11 @@ ROLES_P = "prefill|mixed"
 ROLES_D = 'decode|mixed'
 
 
+def sglang_scheduler_total(samples, by=SERIES):
+    # TP ranks mirror the scheduler's queue within each attention-DP rank.
+    return f"sum by ({by}) (max by ({SERIES},dp_rank) ({samples}))"
+
+
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
@@ -86,8 +91,12 @@ def rules(inventory):
     di_new = group("deepinfer:benchmark_new_tps", "deepinfer", ROLES_P)
     record("new_tps", f"clamp_min(inference:prompt_tps - inference:cached_tps, 0) or {di_new}")
     merge("request_rps", {"sglang": "sglang:num_requests_total", "vllm": "vllm:request_success_total"}, ROLES_D, True)
-    merge("running_requests", {"sglang": "sglang:num_running_reqs", "vllm": "vllm:num_requests_running"})
-    merge("waiting_requests", {"sglang": "sglang:num_queue_reqs", "vllm": "vllm:num_requests_waiting"})
+    for state, sglang_name, vllm_name in (
+        ("running", "num_running_reqs", "num_requests_running"),
+        ("waiting", "num_queue_reqs", "num_requests_waiting"),
+    ):
+        sglang = sglang_scheduler_total(f'sglang:{sglang_name}{{engine="sglang",priority=""}}')
+        record(f"{state}_requests", f'{sglang} or {group("vllm:" + vllm_name, "vllm")}')
     for name, roots in {
         "ttft": {"sglang": "sglang:time_to_first_token_seconds", "vllm": "vllm:time_to_first_token_seconds"},
         "itl": {"sglang": "sglang:inter_token_latency_seconds", "vllm": "vllm:inter_token_latency_seconds"},
@@ -159,7 +168,9 @@ def dashboard():
     service = "{{engine}} · {{service}} · {{taskid}}"
     pool = service + " · {{pod_role}}"
     pool_group = METRIC_GROUP + ",pod_role"
+    pod_group = pool_group + ",pod"
     pod = "{{pod_role}} · {{pod}}"
+    sglang_filter = ',engine="sglang"'
     p = f'pod_role=~"{ROLES_P}"'
     d = f'pod_role=~"{ROLES_D}"'
     row("服务总览")
@@ -192,8 +203,15 @@ def dashboard():
     row("排队、KV Cache 与投机解码")
     group([
         ("运行中 / 排队", "short", [
-            (sum_group(f"inference:{metric}_requests", by=pool_group), label + " " + pool)
-            for metric, label in (("running", "运行"), ("waiting", "排队"))]),
+            (
+                sglang_scheduler_total(filtered("sglang:" + name, ',engine="sglang",priority=""'), pod_group)
+                + " or " + sum_group(f"inference:{state}_requests", ',engine="vllm"', by=pod_group),
+                label + " · " + pod + " · {{cluster}}",
+            )
+            for state, name, label in (
+                ("running", "num_running_reqs", "运行"), ("waiting", "num_queue_reqs", "排队")
+            )
+        ], "按后端展示实际请求数。SGLang 按 DP rank 去重 TP 副本，并使用优先级总计。"),
         ("KV Cache 使用率", "percentunit", [
             (f'max by (engine,service,pod_role,pod) ({filtered(name)})', pod)
             for name in ("sglang:token_usage", "vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")]),
@@ -206,14 +224,28 @@ def dashboard():
     row("PD 分离与 KV 传输")
     group([
         ("P/D 队列", "short", [
-            (sum_group("sglang:" + n, by=pool_group), title + " " + pool)
-            for n, title in (
-                ("num_prefill_bootstrap_queue_reqs", "P Bootstrap"), ("num_prefill_inflight_queue_reqs", "P Inflight"),
-                ("num_decode_prealloc_queue_reqs", "D Prealloc"), ("num_decode_transfer_queue_reqs", "D Transfer"))]),
+            (
+                sglang_scheduler_total(filtered("sglang:" + name, f',engine="sglang",priority="",pod_role="{role}"'), pod_group),
+                title + " · {{pod}} · {{cluster}}",
+            )
+            for name, title, role in (
+                ("num_prefill_bootstrap_queue_reqs", "P Bootstrap", "prefill"),
+                ("num_prefill_inflight_queue_reqs", "P Inflight", "prefill"),
+                ("num_decode_prealloc_queue_reqs", "D Prealloc", "decode"),
+                ("num_decode_transfer_queue_reqs", "D Transfer", "decode"),
+            )
+        ], "P 与 D 各自展示对应队列。同一 DP rank 的重复上报只计一次。"),
         ("KV 传输耗时 P95", "ms", [(f'histogram_quantile(0.95, {sum_group_rate("sglang:kv_transfer_latency_ms_bucket", by="le," + pool_group)})', pool)]),
         ("KV 传输 / Bootstrap 失败次数每秒", "short", [
-            (sum_group_rate(f"sglang:num_{key}_failed_reqs_total", by=pool_group), key + " " + pool)
-            for key in ("transfer", "bootstrap")]),
+            (
+                sglang_scheduler_total(
+                    f"rate({filtered('sglang:num_' + key + '_failed_reqs_total', sglang_filter)}[2m])",
+                    pool_group,
+                ),
+                key + " " + pool,
+            )
+            for key in ("transfer", "bootstrap")
+        ], "按请求失败计数。同一 DP rank 的 TP 副本只计一次。"),
     ])
     group([
         ("KV 实际传输量（MB/s）", "MBs", [(sum_group_rate("sglang:kv_transfer_total_mb_sum", by=pool_group), pool)]),
