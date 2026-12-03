@@ -1,0 +1,4 @@
+.env
+targets.json
+config/
+__pycache__/

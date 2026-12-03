@@ -1,0 +1,6 @@
+[
+  {"endpoint":"192.0.2.10:30001", "engine":"sglang", "pod_role":"prefill", "service":"flash", "pod":"p-0", "gpus":4, "cluster":"gb300", "taskid":"run01", "model":"DeepSeek-V4.1-Flash", "environment":"lab"},
+  {"endpoint":"192.0.2.11:30002", "engine":"sglang", "pod_role":"decode", "service":"flash", "pod":"d-0", "gpus":8, "cluster":"gb300", "taskid":"run01", "model":"DeepSeek-V4.1-Flash", "environment":"lab"},
+  {"endpoint":"127.0.0.1:8000", "engine":"vllm", "pod_role":"mixed", "service":"flash-vllm", "pod":"mixed-0", "gpus":4, "cluster":"gb300", "taskid":"run02", "model":"DeepSeek-V4.1-Flash", "environment":"lab"},
+  {"endpoint":"127.0.0.1:19120", "engine":"deepinfer", "pod_role":"decode", "service":"flash-deepinfer", "pod":"d-0", "gpus":64, "cluster":"gb300", "taskid":"run03", "model":"DeepSeek-V4.1-Flash", "environment":"lab"}
+]
